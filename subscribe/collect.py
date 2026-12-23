@@ -53,23 +53,38 @@ def is_junk_proxy(proxy: dict[str, object]) -> bool:
     return bool(JUNK_NAME_PATTERN.search(name))
 
 
-def select_best_proxies(proxies: list[dict[str, object]], top: int = 0) -> list[dict[str, object]]:
+def select_best_proxies(
+    proxies: list[dict[str, object]], top: int = 0, per_source: int = 3
+) -> list[dict[str, object]]:
     cleaned = [item for item in proxies if isinstance(item, dict) and not is_junk_proxy(item)]
     cleaned.sort(key=lambda item: int(item.get("delay", 10**9) or 10**9))
 
-    unique, seen = [], set()
+    unique, leftover, seen, source_counts = [], [], set(), {}
     for item in cleaned:
         key = f"{item.get('server')}:{item.get('port')}:{item.get('type')}"
         if key in seen:
             continue
         seen.add(key)
-        item.pop("delay", None)
+
+        source = str(item.get("sub", "")).strip()
+        if per_source > 0 and source and source_counts.get(source, 0) >= per_source:
+            leftover.append(item)
+            continue
+
+        if source:
+            source_counts[source] = source_counts.get(source, 0) + 1
         unique.append(item)
 
+    unique.extend(leftover)
     if top and top > 0:
         unique = unique[:top]
 
-    logger.info(f"quality filter finished, candidates: {len(proxies)}, kept: {len(unique)}, top: {top or 'all'}")
+    for item in unique:
+        item.pop("delay", None)
+
+    logger.info(
+        f"quality filter finished, candidates: {len(proxies)}, kept: {len(unique)}, top: {top or 'all'}, sources: {len(source_counts)}"
+    )
     return unique
 
 
@@ -147,10 +162,12 @@ def assign(
         else []
     )
 
-    # 仅更新已有订阅
-    if tasks and kwargs.get("refresh", False):
-        logger.info("skip registering new accounts, will use existing subscriptions for refreshing")
-        return tasks
+    # 仅更新已有订阅；若旧订阅全部失效，则回退到重新收集
+    if kwargs.get("refresh", False):
+        if tasks:
+            logger.info("skip registering new accounts, will use existing subscriptions for refreshing")
+            return tasks
+        logger.warning("no available subscriptions remain, fallback to collecting new airports")
 
     records: dict[str, AirportRecord] = {}
     delimiter = "@#@#"
@@ -282,8 +299,18 @@ def aggregate(args: argparse.Namespace) -> None:
     proxies = list(itertools.chain.from_iterable([x[1] for x in results if x]))
 
     if len(proxies) == 0:
+        if args.refresh:
+            logger.warning("refresh fetched no proxies, fallback to collecting new airports")
+            args.refresh = False
+            return aggregate(args)
         logger.error("exit because cannot fetch any proxy node")
         sys.exit(0)
+
+    source_subs = {
+        str(item.get("sub", "")).strip()
+        for item in proxies
+        if isinstance(item, dict) and str(item.get("sub", "")).strip()
+    }
 
     nodes, workspace = [], os.path.join(PATH, "clash")
 
@@ -335,25 +362,29 @@ def aggregate(args: argparse.Namespace) -> None:
 
         logger.info(f"liveness check finished, total: {len(proxies)}, alive: {len(nodes)}")
         if len(nodes) <= 0:
+            if args.refresh:
+                logger.warning("refresh found no alive proxies, fallback to collecting new airports")
+                args.refresh = False
+                return aggregate(args)
             logger.error(f"cannot fetch any proxy")
             sys.exit(0)
 
     nodes = select_best_proxies(nodes, top=max(0, args.top))
     if len(nodes) <= 0:
+        if args.refresh:
+            logger.warning("refresh found no usable proxies after quality filter, fallback to collecting new airports")
+            args.refresh = False
+            return aggregate(args)
         logger.error("cannot fetch any proxy after quality filter")
         sys.exit(0)
 
-    subscriptions = set()
     for p in nodes:
         # 移除无用的标记
         p.pop("liveness", True)
-
-        sub = p.pop("sub", "")
-        if sub:
-            subscriptions.add(sub)
+        p.pop("sub", None)
 
     data = {"proxies": nodes}
-    urls = list(subscriptions)
+    urls = sorted(source_subs)
     source = "proxies.yaml"
 
     # 如果文件夹不存在则创建
