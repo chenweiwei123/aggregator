@@ -127,12 +127,18 @@ def filter_proxies(proxies: list[dict[str, object]]) -> dict[str, object]:
 def check(
     proxy: dict[str, object], api_url: str, timeout: int, test_url: str, delay: int, strict: bool = False
 ) -> bool:
+    return check_delay(proxy, api_url, timeout, test_url, delay, strict) > 0
+
+
+def check_delay(
+    proxy: dict[str, object], api_url: str, timeout: int, test_url: str, delay: int, strict: bool = False
+) -> int:
     proxy_name = ""
     try:
         proxy_name = urllib.parse.quote(proxy.get("name", ""), safe="")
     except:
         logger.debug(f"encoding proxy name error, proxy: {proxy.get('name', '')}")
-        return False
+        return -1
 
     base_url = f"http://{api_url}/proxies/{proxy_name}/delay?timeout={str(timeout)}&url="
 
@@ -145,7 +151,7 @@ def check(
     if strict:
         targets.append(random.choice(DOWNLOAD_URL))
     try:
-        alive, allowed = True, False
+        delays: list[int] = []
         trace = os.getenv("FOOL_PROOF", "").lower() in ["true", "1"]
 
         if trace:
@@ -161,14 +167,15 @@ def check(
             except:
                 data = {}
 
-            if data.get("delay", -1) <= 0 or data.get("delay", -1) > delay:
-                alive = False
-                break
+            current = data.get("delay", -1)
+            if not isinstance(current, int) or current <= 0 or current > delay:
+                return -1
+            delays.append(current)
 
-        return alive
+        return max(delays) if delays else -1
     except Exception as e:
         logger.debug(f"check failed, proxy: {proxy.get('name')}, message: {str(e)}")
-        return False
+        return -1
 
 
 def is_mihomo() -> bool:

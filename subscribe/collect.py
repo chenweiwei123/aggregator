@@ -34,6 +34,44 @@ PATH = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 
 DATA_BASE = os.path.join(PATH, "data")
 
+JUNK_NAME_PATTERN = re.compile(
+    r"过期|expire|剩余|官网|联系|流量|重置|到期|公告|群|频道|http|www\.",
+    flags=re.I,
+)
+INVALID_SERVERS = {"127.0.0.1", "0.0.0.0", "localhost", "::1"}
+
+
+def is_junk_proxy(proxy: dict[str, object]) -> bool:
+    if not isinstance(proxy, dict):
+        return True
+
+    name = utils.trim(str(proxy.get("name", "")))
+    server = utils.trim(str(proxy.get("server", ""))).lower()
+    if not name or not server or server in INVALID_SERVERS:
+        return True
+
+    return bool(JUNK_NAME_PATTERN.search(name))
+
+
+def select_best_proxies(proxies: list[dict[str, object]], top: int = 0) -> list[dict[str, object]]:
+    cleaned = [item for item in proxies if isinstance(item, dict) and not is_junk_proxy(item)]
+    cleaned.sort(key=lambda item: int(item.get("delay", 10**9) or 10**9))
+
+    unique, seen = [], set()
+    for item in cleaned:
+        key = f"{item.get('server')}:{item.get('port')}:{item.get('type')}"
+        if key in seen:
+            continue
+        seen.add(key)
+        item.pop("delay", None)
+        unique.append(item)
+
+    if top and top > 0:
+        unique = unique[:top]
+
+    logger.info(f"quality filter finished, candidates: {len(proxies)}, kept: {len(unique)}, top: {top or 'all'}")
+    return unique
+
 
 def assign(
     bin_name: str,
@@ -276,8 +314,8 @@ def aggregate(args: argparse.Namespace) -> None:
             [p, clash.EXTERNAL_CONTROLLER, 5000, args.url, args.delay, False] for p in proxies if isinstance(p, dict)
         ]
 
-        masks = utils.multi_thread_run(
-            func=clash.check,
+        delays = utils.multi_thread_run(
+            func=clash.check_delay,
             tasks=params,
             num_threads=args.num,
             show_progress=display,
@@ -289,13 +327,24 @@ def aggregate(args: argparse.Namespace) -> None:
         except:
             logger.error(f"terminate clash process error")
 
-        nodes = [proxies[i] for i in range(len(proxies)) if masks[i]]
+        nodes = []
+        for i, delay in enumerate(delays):
+            if isinstance(delay, int) and delay > 0:
+                proxies[i]["delay"] = delay
+                nodes.append(proxies[i])
+
+        logger.info(f"liveness check finished, total: {len(proxies)}, alive: {len(nodes)}")
         if len(nodes) <= 0:
             logger.error(f"cannot fetch any proxy")
             sys.exit(0)
 
+    nodes = select_best_proxies(nodes, top=max(0, args.top))
+    if len(nodes) <= 0:
+        logger.error("cannot fetch any proxy after quality filter")
+        sys.exit(0)
+
     subscriptions = set()
-    for p in proxies:
+    for p in nodes:
         # 移除无用的标记
         p.pop("liveness", True)
 
@@ -328,7 +377,7 @@ def aggregate(args: argparse.Namespace) -> None:
 
         filename = subconverter.get_filename(target=target)
         list_only = False if target == "v2ray" or target == "mixed" or "ss" in target else not args.all
-        targets.append((convert_name, filename, target, list_only, args.ignore_default_filters))
+        targets.append((convert_name, filename, target, list_only, not args.ignore_default_filters))
 
     for t in targets:
         success = subconverter.generate_conf(generate_conf, t[0], source, t[1], t[2], True, t[3], t[4])
@@ -564,6 +613,14 @@ if __name__ == "__main__":
         action=argparse.BooleanOptionalAction,
         default=utils.env_bool("SKIP_ALIVE_CHECK", False),
         help="skip usability checks",
+    )
+
+    parser.add_argument(
+        "--top",
+        type=int,
+        required=False,
+        default=0,
+        help="keep top N lowest-delay proxies after quality filter, 0 means no limit",
     )
 
     parser.add_argument(
