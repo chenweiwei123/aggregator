@@ -4,7 +4,9 @@
 # @Time    : 2022-07-15
 
 import argparse
+import base64
 import itertools
+import json
 import os
 import random
 import re
@@ -12,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 
 import executable
 import pipeline
@@ -51,6 +54,87 @@ def is_junk_proxy(proxy: dict[str, object]) -> bool:
         return True
 
     return bool(JUNK_NAME_PATTERN.search(name))
+
+
+def proxy_to_share_uri(proxy: dict[str, object]) -> str:
+    if not isinstance(proxy, dict):
+        return ""
+
+    proxy_type = str(proxy.get("type", "")).strip().lower()
+    name = urllib.parse.quote(str(proxy.get("name", "")).strip())
+    server = str(proxy.get("server", "")).strip()
+    port = proxy.get("port", "")
+    if not proxy_type or not server or not port:
+        return ""
+
+    if proxy_type in {"hysteria2", "hy2"}:
+        password = urllib.parse.quote(str(proxy.get("password") or proxy.get("auth") or ""), safe="")
+        params = []
+        sni = str(proxy.get("sni") or proxy.get("servername") or "").strip()
+        if sni:
+            params.append("sni=" + urllib.parse.quote(sni, safe=""))
+        if proxy.get("skip-cert-verify"):
+            params.append("insecure=1")
+        query = ("?" + "&".join(params)) if params else ""
+        return f"hysteria2://{password}@{server}:{port}{query}#{name}"
+
+    if proxy_type == "trojan":
+        password = urllib.parse.quote(str(proxy.get("password", "")), safe="")
+        params = []
+        sni = str(proxy.get("sni") or proxy.get("servername") or "").strip()
+        if sni:
+            params.append("sni=" + urllib.parse.quote(sni, safe=""))
+        if proxy.get("skip-cert-verify"):
+            params.append("allowInsecure=1")
+        query = ("?" + "&".join(params)) if params else ""
+        return f"trojan://{password}@{server}:{port}{query}#{name}"
+
+    if proxy_type == "vless":
+        uuid = urllib.parse.quote(str(proxy.get("uuid", "")), safe="")
+        params = ["encryption=none"]
+        network = str(proxy.get("network", "tcp")).strip() or "tcp"
+        params.append("type=" + urllib.parse.quote(network, safe=""))
+        sni = str(proxy.get("servername") or proxy.get("sni") or "").strip()
+        if sni:
+            params.append("sni=" + urllib.parse.quote(sni, safe=""))
+        if proxy.get("tls"):
+            params.append("security=tls")
+        return f"vless://{uuid}@{server}:{port}?{'&'.join(params)}#{name}"
+
+    if proxy_type == "vmess":
+        payload = {
+            "v": "2",
+            "ps": str(proxy.get("name", "")),
+            "add": server,
+            "port": str(port),
+            "id": str(proxy.get("uuid", "")),
+            "aid": str(proxy.get("alterId", proxy.get("alterid", 0))),
+            "net": str(proxy.get("network", "tcp")),
+            "type": "none",
+            "host": str(proxy.get("servername") or ""),
+            "path": "",
+            "tls": "tls" if proxy.get("tls") else "",
+        }
+        encoded = base64.b64encode(json.dumps(payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        return "vmess://" + encoded
+
+    if proxy_type in {"ss", "shadowsocks"}:
+        method = str(proxy.get("cipher", "")).strip()
+        password = str(proxy.get("password", ""))
+        if not method or not password:
+            return ""
+        userinfo = base64.b64encode(f"{method}:{password}".encode("utf-8")).decode("ascii")
+        return f"ss://{userinfo}@{server}:{port}#{name}"
+
+    return ""
+
+
+def encode_v2ray_subscription(proxies: list[dict[str, object]]) -> str:
+    uris = [proxy_to_share_uri(item) for item in proxies if isinstance(item, dict)]
+    uris = [item for item in uris if item]
+    if not uris:
+        return ""
+    return base64.b64encode("\n".join(uris).encode("utf-8")).decode("ascii")
 
 
 def select_best_proxies(
@@ -418,7 +502,18 @@ def aggregate(args: argparse.Namespace) -> None:
 
         if subconverter.convert(binname=subconverter_bin, artifact=t[0]):
             filepath = os.path.join(DATA_BASE, t[1])
-            shutil.move(os.path.join(PATH, "subconverter", t[1]), filepath)
+            converted = os.path.join(PATH, "subconverter", t[1])
+            if os.path.exists(converted) and os.path.isfile(converted):
+                shutil.move(converted, filepath)
+
+            if t[2] in {"v2ray", "mixed"} and (
+                not os.path.exists(filepath) or not os.path.isfile(filepath) or os.path.getsize(filepath) <= 0
+            ):
+                content = encode_v2ray_subscription(nodes)
+                if content:
+                    with open(filepath, "w+", encoding="utf8") as handle:
+                        handle.write(content)
+                    logger.info(f"fallback encoded {len(nodes)} proxies into {t[1]}")
 
             records[t[1]] = filepath
 
